@@ -1,0 +1,645 @@
+esphome:
+  name: esphome-web-bf250c
+  friendly_name: Piec
+
+  # 🔄 Ustawienie pozycji klapki po starcie urządzenia
+  # Przywraca ostatnią znaną pozycję, aby uniknąć gwałtownego ruchu serwa.
+  on_boot:
+    then:
+      - lambda: |-
+          float init_pos = id(klapka_last_position);
+          if (init_pos < 0.0) init_pos = 0.0;
+          if (init_pos > 100.0) init_pos = 100.0;
+          id(klapka_servo).write(init_pos / 100.0);
+          ESP_LOGI("miarkownik", "on_boot ustawiono pozycje klapki: %.1f%%", init_pos);
+
+# 🧠 ESP32 – konfiguracja sprzętowa
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+
+# 🌐 API – komunikacja z Home Assistant
+api:
+  encryption:
+    key: "hDddCCRskN+K0hUD6lRZafCmzRCmuBvI4iDmySnqG+4="
+
+# 🔄 Aktualizacje OTA
+ota:
+  - platform: esphome
+
+# 🌍 Wbudowany serwer WWW
+web_server:
+  port: 80
+  version: 3
+
+# 📶 WiFi + fallback AP
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "esphome-piec-co"
+    password: !secret wifi_password
+
+captive_portal:
+
+# 🕒 Czas z NTP
+time:
+  - platform: sntp
+    id: sntp_time
+
+# 🌡️ Magistrala 1-Wire (DS18B20)
+one_wire:
+  - platform: gpio
+    pin: 2
+
+
+
+# ============================================================
+# 🌡️ CZUJNIKI TEMPERATURY
+# ============================================================
+sensor:
+
+  # 🔥 Temperatura pieca (główna)
+  - platform: dallas_temp
+    address: 0xe20b2373bcd42128
+    name: "Temperatura Pieca"
+    id: temp_pieca_now
+    update_interval: 30s
+    accuracy_decimals: 1
+    unit_of_measurement: "°C"
+    filters:
+      - round: 0
+
+  # 🚿 Temperatura CWU
+  - platform: dallas_temp
+    address: 0x500b23749591b928
+    name: "Temperatura CWU"
+    id: temp_cwu_now
+    update_interval: 30s
+    accuracy_decimals: 1
+    unit_of_measurement: "°C"
+    filters:
+      - round: 0
+
+  # 🔄 Temperatura powrotu (do ochrony powrotu)
+  - platform: dallas_temp
+    address: 0xe70b2373d63b4a28
+    name: "Temperatura Powrotu"
+    id: temp_powrotu_now
+    update_interval: 30s
+    accuracy_decimals: 1
+    unit_of_measurement: "°C"
+    filters:
+      - round: 0
+
+  # 📊 Pozycja klapki – odczyt z pamięci
+  - platform: template
+    name: "Pozycja klapki (%)"
+    id: klapka_position
+    lambda: |-
+      return id(klapka_last_position);
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+
+
+  - platform: template
+    name: "Czas trzymania temperatury ostatni (s)"
+    id: hold_last_duration_sensor
+    lambda: |-
+      return id(hold_last_duration);
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+
+  - platform: template
+    name: "Czas trzymania średnia (s)"
+    id: hold_avg_duration_sensor
+    lambda: |-
+      return id(hold_avg_duration);
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+
+
+
+# ============================================================
+# 🔌 PRZEKAŹNIKI
+# ============================================================
+switch:
+
+  # 🔥 Grzałka
+  - platform: gpio
+    pin: 16
+    name: "Grzałka"
+    id: grzalka_now
+    icon: mdi:radiator
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  # 🔄 Pompa obiegowa CO
+  - platform: gpio
+    pin: 17
+    name: "Pompa obiegowa"
+    id: pompka_obiegowa
+    icon: mdi:water_pump_off
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  # 🚿 Pompa CWU
+  - platform: gpio
+    pin: 18
+    name: "Pompka CWU"
+    id: pompka_cwu_now
+    icon: mdi:pump
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  # 🤖 Tryb AUTO / MANUAL
+  - platform: template
+    name: "AUTO"
+    id: miarkownik_auto
+    icon: mdi:auto-mode
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - lambda: |-
+          id(miarkownik_auto_state) = true;
+          ESP_LOGI("miarkownik", "AUTO: włączono");
+    turn_off_action:
+      - lambda: |-
+          id(miarkownik_auto_state) = false;
+          ESP_LOGI("miarkownik", "MANUAL: wyłączono");
+
+
+button:
+  - platform: template
+    name: "Restart urządzenia"
+    id: restart_urzadzenia
+    on_press:
+      - lambda: |-
+          ESP_LOGW("system", "Ręczny restart urządzenia!");
+          ESP.restart();
+
+  - platform: template
+    name: "Otwórz klapkę"
+    id: klapka_open_btn
+    on_press:
+      - lambda: |-
+          // Wyłącz tryb AUTO
+          id(miarkownik_auto_state) = false;
+          ESP_LOGI("manual", "AUTO wyłączone – ręczne otwarcie klapki");
+
+          // Ruch serwa do 100%
+          id(servo_motion_target) = 100.0;
+          id(servo_motion_active) = true;
+          id(servo_motion_last_update) = millis();
+
+  - platform: template
+    name: "Zamknij klapkę"
+    id: klapka_close_btn
+    on_press:
+      - lambda: |-
+          // Wyłącz tryb AUTO
+          id(miarkownik_auto_state) = false;
+          ESP_LOGI("manual", "AUTO wyłączone – ręczne zamknięcie klapki");
+
+          // Ruch serwa do 0%
+          id(servo_motion_target) = 0.0;
+          id(servo_motion_active) = true;
+          id(servo_motion_last_update) = millis();
+
+
+
+
+
+# ============================================================
+# ⚙️ SERWO – sterowanie klapką powietrza
+# ============================================================
+output:
+  - platform: ledc
+    pin: 23
+    id: servo_pwm
+    frequency: 50 Hz
+
+servo:
+  - id: klapka_servo
+    output: servo_pwm
+    min_level: 0.03   # 3% – minimalny impuls
+    max_level: 0.12   # 12% – maksymalny impuls
+
+
+# ============================================================
+# 💾 GLOBALNE ZMIENNE
+# ============================================================
+globals:
+
+  # 📍 Ostatnia pozycja klapki
+  - id: klapka_last_position
+    type: float
+    initial_value: '0.0'
+
+  # 🤖 Stan AUTO/MANUAL
+  - id: miarkownik_auto_state
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+
+  # 🎯 Pozycja docelowa (nieużywana, ale zostawiona)
+  - id: klapka_target_position
+    type: float
+    initial_value: '0.0'
+
+  # 💨 Przedmuch – czas ostatniego uruchomienia
+  - id: last_przedmuch
+    type: uint32_t
+    initial_value: '0'
+
+  # 💨 Przedmuch – czas zakończenia
+  - id: przedmuch_end_time
+    type: uint32_t
+    initial_value: '0'
+
+  # 💨 Pozycja klapki sprzed przedmuchu
+  - id: klapka_before_przedmuch
+    type: float
+    initial_value: '0.0'
+
+  # ⚠️ Licznik potencjalnego zacięcia serwa
+  - id: servo_stuck_counter
+    type: int
+    initial_value: '0'
+
+  # 🌡️ Ostatnia temperatura pieca (do wykrywania zacięcia)
+  - id: last_temp_piec
+    type: float
+    initial_value: '0.0'
+
+  # ⚡ Prędkość klapki (krok regulacji)
+  - id: klapka_speed
+    type: float
+    initial_value: '100.0'
+
+  # 🎯  Zapis czasów do przedmuchów
+  - id: hold_start_time
+    type: uint32_t
+    initial_value: '0'
+
+  - id: hold_last_duration
+    type: uint32_t
+    initial_value: '0'
+
+  - id: hold_avg_duration
+    type: float
+    initial_value: '0.0'
+
+  - id: hold_samples_count
+    type: int
+    initial_value: '0'
+
+  - id: servo_motion_active
+    type: bool
+    initial_value: 'false'
+
+  - id: servo_motion_target
+    type: float
+    initial_value: '0.0'
+
+  - id: servo_motion_step
+    type: float
+    initial_value: '2.0'
+
+  - id: servo_motion_last_update
+    type: uint32_t
+    initial_value: '0'
+
+
+
+
+# ============================================================
+# 🧮 USTAWIENIA UŻYTKOWNIKA
+# ============================================================
+number:
+
+  # 🎯 Temperatura zadana
+  - platform: template
+    name: "Temperatura zadana (°C)"
+    id: pid_setpoint
+    min_value: 20
+    max_value: 80
+    step: 1
+    restore_value: true
+    optimistic: true
+    mode: box
+
+
+
+  # 🔧 Histereza
+  - platform: template
+    name: "Histereza (°C)"
+    id: pid_hysteresis
+    min_value: 0.0
+    max_value: 5.0
+    step: 0.1
+    restore_value: true
+    optimistic: true
+    mode: box
+
+
+
+# 💨 Przedmuch – co ile sekund
+  - platform: template
+    name: "Przedmuch – częstotliwość (s)"
+    id: przedmuch_interval_min
+    min_value: 0
+    max_value: 3600
+    step: 1
+    unit_of_measurement: "s"
+    optimistic: true
+    restore_value: true
+    mode: box
+
+ 
+
+
+
+
+  # 💨 Przedmuch – czas trwania
+  - platform: template
+    name: "Przedmuch – czas (s)"
+    id: przedmuch_duration
+    min_value: 0
+    max_value: 60
+    step: 1
+    restore_value: true
+    optimistic: true
+    mode: box
+
+
+
+  # 🚨 Temperatura alarmowa
+  - platform: template
+    name: "Temp. Alarmowa (°C)"
+    id: temp_alarm
+    min_value: 50
+    max_value: 90
+    step: 1
+    restore_value: true
+    optimistic: true
+    mode: box
+
+  # 🔥 Temperatura włączenia pompy CO
+  - platform: template
+    name: "Pompa CO – ON (°C)"
+    id: pompa_co_on_temp
+    min_value: 20
+    max_value: 80
+    step: 1
+    mode: box
+    restore_value: true
+    optimistic: true
+
+  # ❄️ Temperatura wyłączenia pompy CO
+  - platform: template
+    name: "Pompa CO – OFF (°C)"
+    id: pompa_co_off_temp
+    min_value: 20
+    max_value: 80
+    step: 1
+    mode: box
+    restore_value: true
+    optimistic: true
+
+  # 🔧 Offset zamykania klapki przed osiągnięciem temperatury zadanej
+  - platform: template
+    name: "Offset zamykania (°C)"
+    id: offset_zamykania
+    min_value: 0
+    max_value: 10
+    step: 1
+    restore_value: true
+    optimistic: true
+    mode: box
+
+
+
+
+
+# ============================================================
+# 🚨 ALARM TEMPERATURY
+# ============================================================
+binary_sensor:
+  - platform: template
+    name: "Alarm temperatura pieca"
+    id: alarm_temp_piec
+    lambda: |-
+      return id(temp_pieca_now).state > id(temp_alarm).state;
+    on_press:
+      then:
+        - lambda: |-
+            ESP_LOGW("miarkownik", "ALARM: temp pieca przekroczona!");
+            id(klapka_servo).write(0.0);     // zamknij klapkę
+            id(klapka_last_position) = 0.0;
+            id(miarkownik_auto_state) = false;  // wyłącz AUTO
+
+
+
+
+# ============================================================
+# 🤖 SILNIK RUCHU SERWA – NIEBLOKUJĄCY
+# ============================================================
+interval:
+  - interval: 50ms
+    then:
+      - lambda: |-
+          if (!id(servo_motion_active)) return;
+
+          uint32_t now = millis();
+          if (now - id(servo_motion_last_update) < 50) return;
+          id(servo_motion_last_update) = now;
+
+          float current = id(klapka_last_position);
+          float target = id(servo_motion_target);
+          float step = id(servo_motion_step);
+
+          if (fabs(current - target) <= step) {
+              id(klapka_last_position) = target;
+              id(klapka_servo).write(target / 100.0);
+              id(servo_motion_active) = false;
+              ESP_LOGI("servo", "Ruch zakończony: %.1f%%", target);
+              return;
+          }
+
+          if (current < target) current += step;
+          else current -= step;
+
+          id(klapka_last_position) = current;
+          id(klapka_servo).write(current / 100.0);
+
+
+
+# ============================================================
+# 🤖 LOGIKA AUTO + PRZEDMUCH + WYKRYWANIE ZACIĘCIA
+# ============================================================
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (!id(miarkownik_auto_state)) return;
+          // Jeśli serwo wraca po przedmuchu – nie ruszaj AUTO
+          if (id(servo_motion_active)) {
+              return;
+          }
+
+
+          uint32_t now = millis();
+
+          // ===============================
+          // 1. POMIAR CZASU TRZYMANIA TEMP
+          // ===============================
+          if (id(klapka_last_position) == 0 && id(hold_start_time) == 0) {
+              id(hold_start_time) = now;
+          }
+
+          if (id(klapka_last_position) > 0 && id(hold_start_time) > 0) {
+              uint32_t duration = now - id(hold_start_time);
+              id(hold_last_duration) = duration;
+
+              id(hold_samples_count)++;
+              if (id(hold_samples_count) <= 3) {
+                  id(hold_avg_duration) =
+                      ((id(hold_avg_duration) * (id(hold_samples_count) - 1)) + duration)
+                      / id(hold_samples_count);
+              } else {
+                  id(hold_avg_duration) =
+                      (id(hold_avg_duration) * 2 + duration) / 3;
+              }
+
+              id(hold_start_time) = 0;
+
+              ESP_LOGI("hold", "Czas trzymania: %d s, średnia: %.0f s",
+                       duration, id(hold_avg_duration));
+          }
+
+          // ===============================
+          // 2. KONIEC PRZEDMUCHU
+          // ===============================
+          if (id(przedmuch_end_time) > 0 && now >= id(przedmuch_end_time)) {
+
+              id(przedmuch_end_time) = 0;
+
+              float prev = id(klapka_before_przedmuch);
+              if (prev < 0) prev = 0;
+              if (prev > 100) prev = 100;
+
+              // NIEBLOKUJĄCY powrót
+              id(servo_motion_target) = prev;
+              id(servo_motion_active) = true;
+              id(servo_motion_last_update) = now;
+
+              ESP_LOGI("miarkownik", "PRZEDMUCH: powrót do %.1f%%", prev);
+          }
+          // 3. START PRZEDMUCHU
+          bool przedmuch_aktywny =
+              id(przedmuch_interval_min).state > 0 &&
+              id(przedmuch_duration).state > 0;
+
+          if (przedmuch_aktywny) {
+
+              if (id(przedmuch_end_time) > now) {
+                  // przedmuch trwa – nic nie rób dalej z AUTO
+                  return;
+            }
+
+              uint32_t interval_ms = id(przedmuch_interval_min).state * 1000;
+              uint32_t duration_ms = id(przedmuch_duration).state * 1000;
+
+              if (now - id(last_przedmuch) >= interval_ms) {
+
+                  ESP_LOGI("miarkownik", "PRZEDMUCH: otwieram na %d s",
+                           (int) id(przedmuch_duration).state);
+
+                  id(last_przedmuch) = now;
+                  id(klapka_before_przedmuch) = id(klapka_last_position);
+
+                  id(servo_motion_target) = 100.0;
+                  id(servo_motion_active) = true;
+                  id(servo_motion_last_update) = now;
+
+                  id(przedmuch_end_time) = now + duration_ms;
+                  return;  // poczekaj aż się skończy przedmuch
+              }
+          }
+
+
+
+          // ===============================
+          // 4. LOGIKA AUTO (OFFSET + HISTERESIS)
+          // ===============================
+          float temp = id(temp_pieca_now).state;
+          float target = id(pid_setpoint).state;
+          float hyst = id(pid_hysteresis).state;
+          float offset = id(offset_zamykania).state;
+          float pos = id(klapka_last_position);
+
+          // ---------- OFFSET ----------
+          if (temp >= target - offset && temp < target + hyst) {
+
+              pos -= id(klapka_speed) * 0.1;
+              if (pos < 0) pos = 0;
+
+              if (fabs(pos - id(klapka_last_position)) >= 0.5) {
+                  id(servo_motion_target) = pos;
+                  id(servo_motion_active) = true;
+                  id(servo_motion_last_update) = now;
+
+                  ESP_LOGI("miarkownik",
+                      "OFFSET: T=%.1f / %.1f (offset %.1f°C) → klapka %.1f%%",
+                      temp, target, offset, pos
+                  );
+              }
+
+              return;
+          }
+
+          // ---------- HISTERESIS ----------
+          if (temp < target - hyst) {
+              pos += id(klapka_speed) * 0.1;
+          }
+          else if (temp > target + hyst) {
+              pos -= id(klapka_speed) * 0.1;
+          }
+
+          if (pos < 0) pos = 0;
+          if (pos > 100) pos = 100;
+
+          bool moved = false;
+          if (fabs(pos - id(klapka_last_position)) >= 0.5) {
+
+              id(servo_motion_target) = pos;
+              id(servo_motion_active) = true;
+              id(servo_motion_last_update) = now;
+
+              moved = true;
+
+              ESP_LOGI("miarkownik",
+                  "AUTO: T=%.1f / %.1f → klapka %.1f%%",
+                  temp, target, pos
+              );
+          }
+
+          // ===============================
+          // 5. WYKRYWANIE ZACIĘCIA SERWA
+          // ===============================
+          float current_temp = temp;
+
+          if (moved) {
+              if (fabs(current_temp - id(last_temp_piec)) < 0.1) {
+                  id(servo_stuck_counter)++;
+              } else {
+                  id(servo_stuck_counter) = 0;
+              }
+          }
+
+          id(last_temp_piec) = current_temp;
+
+          if (id(servo_stuck_counter) > 12) {
+              ESP_LOGE("miarkownik", "UWAGA: możliwe zacięcie serwa!");
+              id(servo_stuck_counter) = 0;
+          }
